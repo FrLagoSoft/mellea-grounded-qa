@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+
+# Local copies of the syllabi and model files: keep out of Git
+data/raw/
+models/
+*.zip
+
+# OS junk
+.DS_Store
+Thumbs.db

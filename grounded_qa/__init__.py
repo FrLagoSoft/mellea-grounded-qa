@@ -1,0 +1,1 @@
+"""Grounded Q&A Assistant: answers that cite a passage, or say "not found in the sources"."""
