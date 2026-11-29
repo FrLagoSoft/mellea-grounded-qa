@@ -50,22 +50,28 @@ async def passage_states_answer(question: str, passage: str, answer: str) -> boo
     """
 
 
-def _normalize(s: str) -> str:
-    """Lowercase and collapse whitespace, so a line break doesn't break a match."""
-    return " ".join(s.lower().split())
+def _check_citation(a: Answer, passages: list[Passage]) -> tuple[Passage | None, str | None]:
+    """Resolve one unambiguous source and verify the returned quote exactly."""
+    by_id: dict[str, Passage] = {}
+    for passage in passages:
+        if passage.id in by_id:
+            return None, f"duplicate passage ID: {passage.id}"
+        by_id[passage.id] = passage
+    if not a.found:
+        return None, None  # answer() normalizes refusals to Answer.not_found()
+    if not a.text.strip():
+        return None, "answer text must not be empty"
+    if a.citation_id not in by_id:
+        return None, f"citation_id must be one of the passage IDs: {', '.join(by_id)}"
+    cited = by_id[a.citation_id]
+    if not a.quote or not a.quote.strip() or a.quote not in cited.text:
+        return None, f"quote must be copied word for word from passage {a.citation_id}"
+    return cited, None
 
 
 def citation_problem(a: Answer, passages: list[Passage]) -> str | None:
     """Check 1, no model: say what's wrong with the citation, or None if it holds up."""
-    if not a.found:
-        return None  # a refusal cites nothing, so there's nothing to check
-    by_id = {p.id: p for p in passages}
-    if a.citation_id not in by_id:
-        return f"citation_id must be one of the passage IDs: {', '.join(by_id)}"
-    quote = _normalize(a.quote or "").strip(" .,;:!?\"'")  # a stray "?" at the end isn't a made-up quote
-    if not quote or quote not in _normalize(by_id[a.citation_id].text):
-        return f"quote must be copied word for word from passage {a.citation_id}"
-    return None
+    return _check_citation(a, passages)[1]
 
 
 async def support_problem(question: str, a: Answer, passage: Passage, backend: Backend) -> str | None:
@@ -97,9 +103,9 @@ def grounding_requirement(question: str, passages: list[Passage], backend: Backe
         a = _answer_under_check(ctx)
         if a is None:
             return ValidationResult(False, reason="output is not a valid Answer")
-        problem = citation_problem(a, passages)
+        cited, problem = _check_citation(a, passages)
         if problem is None and a.found:
-            cited = next(p for p in passages if p.id == a.citation_id)
+            assert cited is not None
             problem = await support_problem(question, a, cited, backend)
         return ValidationResult(problem is None, reason=problem)  # reason is what a repair strategy shows the model
 

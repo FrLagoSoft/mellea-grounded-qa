@@ -1,9 +1,13 @@
 """Offline tests for issue #11 (no model needed)."""
 import asyncio
 import inspect
+from unittest.mock import AsyncMock
+
+import pytest
 
 from mellea import RejectionSamplingStrategy
 
+from grounded_qa import grounding
 from grounded_qa.grounding import RefuseIfUngrounded, citation_problem, grounding_args, grounding_requirement
 from grounded_qa.schemas import Answer, Passage
 
@@ -47,14 +51,14 @@ def test_real_citation_passes():
     assert citation_problem(a, PASSAGES) is None
 
 
-def test_quote_match_ignores_case_and_line_breaks():
+def test_altered_case_and_line_breaks_are_not_verbatim():
     a = Answer(text="3", citation_id="a-1", quote="credits: 3 subject area", found=True)
-    assert citation_problem(a, PASSAGES) is None
+    assert citation_problem(a, PASSAGES) is not None
 
 
-def test_quote_match_ignores_punctuation_at_the_ends():
+def test_added_punctuation_is_not_verbatim():
     a = Answer(text="3", citation_id="a-1", quote="Number of Credits: 3?", found=True)
-    assert citation_problem(a, PASSAGES) is None
+    assert citation_problem(a, PASSAGES) is not None
 
 
 def test_unknown_citation_id_fails():
@@ -117,3 +121,54 @@ def test_grounding_args_fills_both_arguments():
 
     args = grounding_args("How many credits?", PASSAGES, _Session())
     assert len(args["requirements"]) == 1 and isinstance(args["strategy"], RefuseIfUngrounded)
+
+
+def test_duplicate_ids_rejected_before_judge(monkeypatch):
+    judge = AsyncMock()
+    monkeypatch.setattr(grounding, "passage_states_answer", judge)
+    passages = [Passage(id="same", doc="first", text="Credits: 4"),
+                Passage(id="same", doc="second", text="Credits: 3")]
+    candidate = Answer(text="3", citation_id="same", quote="Credits: 3", found=True)
+    requirement = grounding_requirement("Credits?", passages, backend=None)
+    result = asyncio.run(requirement.validation_fn(_Ctx(candidate)))
+    assert not result and "duplicate passage ID" in result.reason
+    judge.assert_not_awaited()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_semantic_verdict_reaches_requirement(monkeypatch, supported):
+    judge = AsyncMock(return_value=(supported, None))
+    monkeypatch.setattr(grounding, "passage_states_answer", judge)
+    candidate = Answer(text="3", citation_id="a-1", quote="Number of Credits: 3", found=True)
+    backend = object()
+    requirement = grounding_requirement("How many credits?", PASSAGES, backend)
+    result = asyncio.run(requirement.validation_fn(_Ctx(candidate)))
+    assert bool(result) is supported
+    judge.assert_awaited_once()
+    arguments = judge.await_args.kwargs
+    assert arguments["backend"] is backend
+    assert arguments["question"] == "How many credits?"
+    assert arguments["passage"] == PASSAGES[0].text
+    assert arguments["answer"] == candidate.text
+    assert arguments["context"].last_output() is None
+
+
+def test_judge_error_is_not_an_acceptance(monkeypatch):
+    monkeypatch.setattr(grounding, "passage_states_answer",
+                        AsyncMock(side_effect=RuntimeError("Judge unavailable")))
+    candidate = Answer(text="3", citation_id="a-1", quote="Number of Credits: 3", found=True)
+    requirement = grounding_requirement("Credits?", PASSAGES, backend=None)
+    with pytest.raises(RuntimeError, match="Judge unavailable"):
+        asyncio.run(requirement.validation_fn(_Ctx(candidate)))
+
+
+@pytest.mark.parametrize("updates", [{"text": " "}, {"citation_id": None}, {"quote": "\t"}])
+def test_incomplete_success_is_rejected(updates):
+    candidate = Answer(text="3", citation_id="a-1", quote="Number of Credits: 3", found=True)
+    assert citation_problem(candidate.model_copy(update=updates), PASSAGES) is not None
+
+
+def test_verbatim_quote_can_span_lines():
+    candidate = Answer(text="3", citation_id="a-1",
+                       quote="Credits: 3\nSubject Area", found=True)
+    assert citation_problem(candidate, PASSAGES) is None
