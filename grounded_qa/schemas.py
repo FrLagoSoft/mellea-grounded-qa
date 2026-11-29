@@ -23,10 +23,12 @@ class Passage(BaseModel):
 
 
 class Answer(BaseModel):
-    text: str                       # the answer, or NOT_FOUND
-    citation_id: str | None = None  # ID of the passage that supports the answer
-    quote: str | None = None        # short phrase copied word for word from that passage
-    found: bool                     # False means the passages don't answer the question
+    # No defaults on purpose (#11): a field with a default is optional in the JSON
+    # schema, so the model was allowed to skip citation_id and quote entirely.
+    text: str                # the answer, or NOT_FOUND
+    citation_id: str | None  # ID of the passage that supports the answer, or null
+    quote: str | None        # short phrase copied word for word from that passage, or null
+    found: bool              # False means the passages don't answer the question
 
     @classmethod
     def not_found(cls) -> "Answer":

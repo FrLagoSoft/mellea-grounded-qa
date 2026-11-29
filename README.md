@@ -34,3 +34,40 @@ the shared retriever doesn't change the function.
 
 Known gap: "Who teaches COP 3530?" gets a made-up answer with a real quote.
 The grounding check (#11) and retry/refuse (#12) are meant to catch it.
+
+Note (#11): in our test runs this question was refused, and an answer like that
+is now rejected when `answer()` is called with `grounding_args()` (see below).
+
+### Grounding check (#11)
+
+```bash
+python -m pytest -q                # includes the offline grounding tests
+python -m grounded_qa.grounding    # needs Ollama with granite4.1:3b
+```
+
+`grounding_requirement(question, passages, backend)` in `grounded_qa/grounding.py`
+passes an answer only if both checks hold:
+
+1. `citation_id` is a real passage ID and `quote` is copied word for word from
+   that passage (plain Python, no model call).
+2. A judge call on the same model confirms the cited passage states the answer.
+
+Every `Answer` field is now required (`citation_id` and `quote` can still be
+null), so the model can't skip the citation.
+
+Unsupported answers are rejected: an answer that fails the check comes back as
+`not found in the sources`. Plain `answer(q)` is not checked; pass the
+grounding arguments:
+
+```python
+answer(q, passages, m, **grounding_args(q, passages, m))
+```
+
+`grounding_args()` fills `answer()`'s `requirements` and `strategy` with the
+check and `RefuseIfUngrounded`, a strategy that checks once and swaps a failed
+answer for the refusal (Mellea's own strategies hand back the failed answer).
+Repairing before refusing is #12.
+
+Note: `RefuseIfUngrounded` and `grounding_args()` are only needed because the
+check is plugged into `answer()` from outside. If `answer()` ran the grounding
+check and refused on its own, neither would be needed.
