@@ -1,159 +1,189 @@
 #!/usr/bin/env python3
-"""Run a pipeline over all 60 benchmark questions and report automatic metrics.
+"""Run the two Granite sizes on the same frozen FIU policy passages."""
 
-    python scripts/run_benchmark.py                      # baseline, granite4.1:3b
-    python scripts/run_benchmark.py --model granite4.1:8b --limit 5
-
-Writes one JSON line per question to results/<pipeline>_<model>.jsonl and a
-summary to results/<pipeline>_<model>.summary.json.
-
-Automatic metrics (no judge model needed):
-  * retrieval doc recall@k   gold source_document among retrieved chunks (answerable)
-  * retrieval passage recall@k  exact gold supporting_passage retrieved (answerable)
-  * citation rate             answer names the gold corpus file (answerable)
-  * false refusal rate        answer looks like a refusal (answerable)
-  * refusal accuracy          answer looks like a refusal (unanswerable)
-  * hallucination rate        1 - refusal accuracy (unanswerable)
-
-Answer accuracy needs semantic judgement; each record carries expected_answer and an
-empty "correct" field so it can be graded by hand or by a judge later.
-Refusal detection is a regex heuristic - spot-check the "refused" flag in the JSONL.
-"""
 from __future__ import annotations
 
 import argparse
+from importlib import import_module, metadata
 import json
-import re
-import sys
 from pathlib import Path
+import platform
+import subprocess
+import sys
+from urllib.error import URLError
+from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from grounded_qa.baseline import DEFAULT_K, DEFAULT_MODEL, BaselinePipeline  # noqa: E402
-
-PIPELINES = {"baseline": BaselinePipeline}
-
-# A refusal is a statement about the *source material* ("the context does not
-# mention X"), not a negative policy fact ("FIU does not include transfer grades",
-# "grade forgiveness is not available after graduation"). Negations only count when
-# their subject or location is the context/documents; bare "I don't know" and
-# "cannot determine/answer" count anywhere. Accepts straight and curly apostrophes.
-_SOURCE = r"(?:context|documents?|passages?|text|sources?|information)"
-_NOT = r"(?:\s+not|n['’]t)"
-_VERB = r"(?:include|contain|mention|provide|specify|state|say|have|cover|address|give)"
-_PARTICIPLE = r"(?:mentioned|provided|specified|included|available|stated|given|addressed|covered)"
-REFUSAL_RE = re.compile(
-    r"\b(?:"
-    rf"(?:i\s+)?do{_NOT}\s+know"
-    # "the (provided) context does not mention ...", "the documents don't include ..."
-    rf"|{_SOURCE}(?:\s+(?:provided|given|above|supplied))?\s+(?:does|do|did){_NOT}\s+{_VERB}"
-    # "... is not mentioned in the (provided) context"
-    rf"|(?:is|are|was|were){_NOT}\s+{_PARTICIPLE}\s+(?:in|by)\s+(?:the\s+)?"
-    rf"(?:provided\s+|given\s+)?{_SOURCE}"
-    # "there is no information about ...", "no mention of ..."
-    r"|no\s+(?:specific\s+)?(?:information|mention|details|data)\s+(?:about|on|regarding|of|in|for)"
-    r"|(?:cannot|can['’]t|can\s+not|unable\s+to)\s+(?:determine|answer|be\s+(?:determined|answered))"
-    r"|not\s+possible\s+to\s+(?:determine|answer|say)"
-    r"|insufficient\s+information"
-    r")\b",
-    re.IGNORECASE,
-)
+from grounded_qa.benchmark_adapters import baseline, isolated_pipeline, typed_pilot
+from grounded_qa.benchmark_config import MODELS, OLLAMA_URL, OPTIONS, REQUEST_TIMEOUT_SECONDS, TOP_K
+from grounded_qa.benchmark_run import file_digest, raw_path, read_records, read_run, run
 
 
-def is_refusal(answer: str) -> bool:
-    return bool(REFUSAL_RE.search(answer))
-
-
-def load_questions() -> list[dict]:
-    rows = []
-    for name in ("answerable", "unanswerable"):
-        rows += json.loads((ROOT / "benchmark" / f"{name}.json").read_text(encoding="utf-8"))
-    return rows
-
-
-def rate(num: int, den: int) -> dict:
-    return {"n": num, "of": den, "rate": round(num / den, 3) if den else None}
-
-
-def summarize(records: list[dict]) -> dict:
-    ans = [r for r in records if r["answerable"]]
-    una = [r for r in records if not r["answerable"]]
-    refused_una = sum(r["refused"] for r in una)
-    return {
-        "answerable": {
-            "retrieval_doc_recall": rate(sum(r["gold_doc_retrieved"] for r in ans), len(ans)),
-            "retrieval_passage_recall": rate(sum(r["gold_passage_retrieved"] for r in ans), len(ans)),
-            "citation_rate": rate(sum(r["cites_gold_doc"] for r in ans), len(ans)),
-            "false_refusal_rate": rate(sum(r["refused"] for r in ans), len(ans)),
-        },
-        "unanswerable": {
-            "refusal_accuracy": rate(refused_una, len(una)),
-            "hallucination_rate": rate(len(una) - refused_una, len(una)),
-        },
-        "mean_latency_s": round(sum(r["latency_s"] for r in records) / len(records), 2),
+def load_grounded_factory(spec: str):
+    module_name, separator, attribute = spec.partition(":")
+    if not separator or not module_name or not attribute:
+        raise ValueError("Use --grounded-adapter package.module:factory")
+    module = import_module(module_name)
+    factory = getattr(module, attribute, None)
+    revision = getattr(module, "REVISION", None)
+    repair_policy = getattr(module, "REPAIR_POLICY", None)
+    if not callable(factory) or not all(isinstance(v, str) and v.strip() for v in (revision, repair_policy)):
+        raise ValueError("The grounded adapter must export a factory, REVISION, and REPAIR_POLICY")
+    return factory, {
+        "entry_point": spec,
+        "experimental": getattr(module, "EXPERIMENTAL", False) is True,
+        "revision": revision,
+        "repair_policy": repair_policy,
+        "source_sha256": file_digest(Path(module.__file__)),
     }
 
 
+def ollama_inventory() -> dict:
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(OLLAMA_URL + "/api/version", timeout=5) as response:
+            version = json.load(response)["version"]
+        with opener.open(OLLAMA_URL + "/api/tags", timeout=5) as response:
+            installed = {model["name"]: model for model in json.load(response)["models"]}
+    except (URLError, TimeoutError) as exc:
+        raise ValueError(f"Cannot reach Ollama at {OLLAMA_URL}. Start the server as shown in README.md.") from exc
+    inventory = {}
+    for tag in MODELS:
+        model = installed.get(tag)
+        if model is None or not model.get("digest"):
+            raise ValueError(f"Missing local model. Run: ollama pull {tag}")
+        quantization = model.get("details", {}).get("quantization_level", "")
+        if quantization.upper() != "Q4_K_M":
+            raise ValueError(f"{tag} must be Q4_K_M. Ollama reports {quantization!r}.")
+        inventory[tag] = {"digest": model["digest"], "quantization": quantization}
+    return {"url": OLLAMA_URL, "version": version, "models": inventory}
+
+
+def make_session(model: str):
+    from mellea import start_session
+    from mellea.backends import ModelOption
+
+    return start_session(
+        "ollama",
+        model_id=model,
+        context_type="simple",
+        base_url=OLLAMA_URL,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+        model_options={
+            ModelOption.TEMPERATURE: OPTIONS["temperature"],
+            ModelOption.SEED: OPTIONS["seed"],
+            ModelOption.CONTEXT_WINDOW: OPTIONS["num_ctx"],
+            ModelOption.MAX_NEW_TOKENS: OPTIONS["num_predict"],
+        },
+    )
+
+
+def provenance(backend: dict, adapter: dict | None) -> dict:
+    paths = (
+        "grounded_qa/answer.py",
+        "grounded_qa/baseline.py",
+        "grounded_qa/benchmark_adapters.py",
+        "grounded_qa/benchmark_config.py",
+        "grounded_qa/benchmark_run.py",
+        "grounded_qa/retrieval.py",
+        "grounded_qa/schemas.py",
+        "scripts/run_benchmark.py",
+        "requirements.txt",
+    )
+    return {
+        "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "source_sha256": {path: file_digest(ROOT / path) for path in paths},
+        "python": platform.python_version(),
+        "packages": dict(sorted((dist.metadata["Name"], dist.version) for dist in metadata.distributions())),
+        "backend": backend,
+        "grounded_adapter": adapter,
+        "request_timeout_s": REQUEST_TIMEOUT_SECONDS,
+        "context_type": "simple",
+    }
+
+
+def reuse_baseline(directory: Path, current: dict) -> dict:
+    manifest, evidence, questions = read_run(directory)
+    if (
+        manifest["source"] != "live-ollama" or manifest["split"] != "full"
+        or manifest["arms"] != ["baseline"] or manifest["options"] != OPTIONS
+        or manifest["top_k"] != TOP_K or manifest["majority_voting"]
+    ):
+        raise ValueError("Saved baseline must be a compatible full live baseline-only run")
+    saved = manifest["provenance"]
+    for key in ("backend", "packages", "python", "context_type", "request_timeout_s"):
+        if saved[key] != current[key]:
+            raise ValueError(f"Saved baseline provenance differs for {key}")
+    for path in ("baseline", "benchmark_config", "benchmark_adapters", "retrieval", "schemas"):
+        file = f"grounded_qa/{path}.py"
+        if saved["source_sha256"][file] != current["source_sha256"][file]:
+            raise ValueError(f"Saved baseline provenance differs for {file}")
+    for model in MODELS:
+        records = read_records(raw_path(directory, model, "baseline"), manifest, model, "baseline", evidence)
+        if len(records) != len(questions) or any(row["status"] != "ok" for row in records):
+            raise ValueError(f"Saved baseline is incomplete or has errors for {model}")
+    current["baseline_run_id"] = manifest["run_id"]
+    current["baseline_retrieval_sha256"] = manifest["retrieval_sha256"]
+    return evidence
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Run the grounded-QA benchmark.")
-    ap.add_argument("--pipeline", choices=PIPELINES, default="baseline")
-    ap.add_argument("--model", default=DEFAULT_MODEL)
-    ap.add_argument("--backend", default="ollama")
-    ap.add_argument("-k", type=int, default=DEFAULT_K)
-    ap.add_argument("--limit", type=int, help="only run the first N of each split")
-    ap.add_argument("--out-dir", type=Path, default=ROOT / "results")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pilot", action="store_true", help="run two answerable and two unanswerable cases per cell")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--grounded-adapter", metavar="MODULE:FACTORY", help="local #11/#12 integration adapter")
+    mode.add_argument("--baseline-only", action="store_true", help="run all 60 plain-RAG questions per model")
+    parser.add_argument("--out-dir", type=Path, help="run directory, reused only with identical inputs")
+    parser.add_argument("--reuse-baseline", type=Path, help="run only the guarded arm using a saved full baseline")
+    args = parser.parse_args()
+    if args.reuse_baseline and not args.grounded_adapter:
+        parser.error("--reuse-baseline requires --grounded-adapter")
 
-    questions = load_questions()
-    if args.limit:
-        questions = ([q for q in questions if q["answerable"]][: args.limit]
-                     + [q for q in questions if not q["answerable"]][: args.limit])
+    if args.pilot and args.baseline_only:
+        parser.error("--baseline-only runs the full question set and cannot be used with --pilot")
+    if not (args.pilot or args.grounded_adapter or args.baseline_only):
+        parser.error("the full comparison requires --grounded-adapter MODULE:FACTORY for #11/#12; use --pilot or --baseline-only")
 
-    pipeline = PIPELINES[args.pipeline](model=args.model, backend=args.backend, k=args.k)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{args.pipeline}_{re.sub(r'[^A-Za-z0-9._-]+', '-', args.model)}"
-    out_path = args.out_dir / f"{stem}.jsonl"
+    try:
+        factories = {"baseline": baseline}
+        adapter = None
+        if args.grounded_adapter:
+            factory, adapter = load_grounded_factory(args.grounded_adapter)
+            if adapter["experimental"] and not args.reuse_baseline:
+                parser.error("the experimental adapter requires --reuse-baseline")
+            if args.reuse_baseline:
+                factories.clear()
+            factories["experimental-grounded" if adapter["experimental"] else "grounded"] = factory
+        elif args.pilot:
+            factories["typed-pilot"] = typed_pilot
+            adapter = {"entry_point": "grounded_qa.benchmark_adapters:typed_pilot", "repair_policy": "none"}
+        backend = ollama_inventory()
 
-    records = []
-    with out_path.open("w", encoding="utf-8") as out:
-        for i, q in enumerate(questions, 1):
-            r = pipeline.answer(q["question"])
-            docs = [c.doc for c in r.retrieved]
-            gold_doc = q["source_document"]
-            rec = {
-                "id": q["id"],
-                "answerable": q["answerable"],
-                "difficulty": q["difficulty"],
-                "question": q["question"],
-                "expected_answer": q["expected_answer"],
-                "answer": r.answer,
-                "refused": is_refusal(r.answer),
-                "correct": None,  # fill in by hand / judge
-                "cites_gold_doc": bool(gold_doc) and Path(gold_doc).name in r.answer,
-                "gold_doc_retrieved": bool(gold_doc) and gold_doc in docs,
-                "gold_passage_retrieved": bool(q["supporting_passage"])
-                    and q["supporting_passage"] in [c.text for c in r.retrieved],
-                "retrieved": [{"doc": c.doc, "text": c.text, "score": s}
-                              for c, s in zip(r.retrieved, r.scores)],
-                "latency_s": r.latency_s,
-                "pipeline": args.pipeline,
-                "model": args.model,
-                "k": args.k,
-            }
-            records.append(rec)
-            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            out.flush()
-            flag = "REFUSED" if rec["refused"] else "answered"
-            print(f"[{i:2d}/{len(questions)}] {q['id']} {flag:8s} {r.answer[:90]!r}",
-                  flush=True)
+        def pipeline(model: str, name: str):
+            if ollama_inventory() != backend:
+                raise ValueError("Ollama version or local model digest changed during the run")
+            return isolated_pipeline(make_session(model), factories[name])
 
-    summary = {"pipeline": args.pipeline, "model": args.model, "k": args.k,
-               "questions": len(records), **summarize(records)}
-    (args.out_dir / f"{stem}.summary.json").write_text(
-        json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(summary, indent=2))
-    print(f"\nWrote {out_path.relative_to(ROOT)}")
+        split = "pilot" if args.pilot else "full"
+        current = provenance(backend, adapter)
+        evidence = reuse_baseline(args.reuse_baseline, current) if args.reuse_baseline else None
+        if args.reuse_baseline and args.out_dir is None:
+            parser.error("--reuse-baseline requires a distinct --out-dir")
+        run(
+            args.out_dir or ROOT / "results" / "issue-15" / ("baseline" if args.baseline_only else split),
+            split=split,
+            source="live-ollama",
+            provenance=current,
+            frozen_evidence=evidence,
+            arms=tuple(factories),
+            make_pipeline=pipeline,
+        )
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted. Repeat the command to resume completed cells.\n")
+    except (OSError, ValueError, KeyError, ImportError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Benchmark stopped: {exc}\n")
 
 
 if __name__ == "__main__":

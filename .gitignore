@@ -21,3 +21,24 @@ models/
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Include only the two measured full runs needed to reproduce Issue #15.
+/results/issue-15/*
+!/results/issue-15/README.md
+!/results/issue-15/baseline/
+!/results/issue-15/experimental-grounded/
+/results/issue-15/baseline/*
+/results/issue-15/experimental-grounded/*
+!/results/issue-15/baseline/manifest.json
+!/results/issue-15/baseline/retrieval.json
+!/results/issue-15/baseline/granite3.3-2b_baseline.jsonl
+!/results/issue-15/baseline/granite3.3-8b_baseline.jsonl
+!/results/issue-15/baseline/review-evaluated.csv
+!/results/issue-15/baseline/summary.json
+!/results/issue-15/experimental-grounded/manifest.json
+!/results/issue-15/experimental-grounded/retrieval.json
+!/results/issue-15/experimental-grounded/granite3.3-2b_experimental-grounded.jsonl
+!/results/issue-15/experimental-grounded/granite3.3-8b_experimental-grounded.jsonl
+!/results/issue-15/experimental-grounded/review-evaluated.csv
+!/results/issue-15/experimental-grounded/summary.json
+!/results/issue-15/experimental-grounded/comparison.json

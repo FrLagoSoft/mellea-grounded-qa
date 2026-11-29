@@ -1,0 +1,4 @@
+# Preserve recorded bytes for offline hash and comparison checks.
+/results/issue-15/*/*.csv -text whitespace=cr-at-eol
+/results/issue-15/*/*.json -text
+/results/issue-15/*/*.jsonl -text

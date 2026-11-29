@@ -15,12 +15,10 @@ Ask questions over a real set of documents and get answers that cite their sourc
 pip install -r requirements.txt
 ollama pull granite4.1:3b
 python -m grounded_qa.baseline "What GPA triggers academic warning?"
-python scripts/run_benchmark.py            # all 60 questions -> results/
 ```
 
-`run_benchmark.py` writes per-question results to `results/<pipeline>_<model>.jsonl` and metrics to `.summary.json`. The metrics are retrieval recall, citation rate, false-refusal rate, and refusal/hallucination rate on unanswerables. Answer accuracy needs semantic grading: each record has a `correct` field to fill in. Refusals are detected with a regex heuristic, so spot-check the `refused` flag.
-
-The grounded pipeline should reuse the same retriever, model, and `k`, so any score difference comes from grounding alone.
+The original baseline artifacts under `results/` are from PR #16's single-model
+run. Its automatic refusal flags and ungraded answers are historical artifacts.
 
 **Contribute:** fork, pick an issue, open a PR. Interface (CLI / notebook / web) is your team's choice.
 
@@ -352,3 +350,296 @@ failure did not recur during these diagnostics, so its historical cause has
 not been established. Keep it as an intermittent model-quality risk rather
 than claiming it has been permanently eliminated. The automated live checker
 now detects a recurrence, and rejection logs expose the candidate and reason.
+
+## Issue #15 cross-model benchmark
+
+The comparison uses [PR #16's policy corpus, question set, BM25 retriever, and
+plain-RAG baseline](https://github.com/swith004/mellea-grounded-qa/pull/16)
+and [PR #20's typed Mellea answer interface](https://github.com/swith004/mellea-grounded-qa/pull/20).
+Each full run uses all 45 answerable and 15 unanswerable questions in
+[BENCHMARK_README.md](BENCHMARK_README.md), for 240 responses across four cells.
+
+Each question uses the same ordered top four BM25 passages in all cells.
+The runner saves the passage text, ID, document, and score once. It passes
+only the question and those passages to each pipeline. Inference uses local
+Ollama, Q4_K_M Granite tags with recorded digests, temperature 0, seed 0,
+a 4,096-token context, and a 256-token generation cap per call. Sessions
+reset after each question. Majority voting is disabled. Plain RAG gives the
+model the passages in the original one-call prompt. The team-approved
+experimental Mellea arm uses a typed prompt, citation validation, and bounded
+repair. The comparison measures the combined effect of those changes.
+
+### Local setup and pilot
+
+From a fresh checkout with Python 3.12 available:
+
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python scripts/validate_benchmark.py
+.venv/bin/python -m pytest -q
+```
+
+On macOS with Homebrew, install Ollama and leave its foreground server
+running in a dedicated terminal:
+
+```sh
+brew install ollama
+OLLAMA_HOST=127.0.0.1:11434 OLLAMA_NO_CLOUD=1 OLLAMA_MAX_LOADED_MODELS=1 ollama serve
+```
+
+In another terminal, from the checkout:
+
+```sh
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+curl -fsS http://127.0.0.1:11434/api/version
+ollama pull granite3.3:2b
+ollama pull granite3.3:8b
+ollama list
+.venv/bin/python scripts/run_benchmark.py --pilot --out-dir results/issue-15/typed-pilot
+.venv/bin/python scripts/grade_results.py results/issue-15/typed-pilot --prepare-review
+```
+
+The pilot runs `A001`, `A026`, `U001`, and `U015` in each cell. With
+no grounded adapter, the Mellea arm is labeled `typed-pilot` and exercises
+typed generation only. Check the four JSONL files for errors, raw responses,
+citation fields, and latency. While the pilot is running, use `ollama ps`
+to check GPU offload and context on each loaded model.
+
+### Capture plain RAG while grounding is pending
+
+Once the local pilot passes, the baseline-only command runs all 60 questions on
+each model and keeps both plain-RAG cells in their own directory:
+
+```sh
+baseline_dir=results/issue-15/live-baseline
+.venv/bin/python scripts/run_benchmark.py --baseline-only --out-dir "$baseline_dir"
+.venv/bin/python scripts/grade_results.py "$baseline_dir" --prepare-review
+# Grade the 120 responses in the review CSV, then run:
+.venv/bin/python scripts/grade_results.py "$baseline_dir"
+```
+
+The baseline-only run uses the full dataset and the same retrieval, model settings,
+and plain-RAG pipeline as the four-cell run. Before reusing its scores in a later
+comparison, compare the manifests' dataset and retrieval hashes, model digests,
+runtime and package versions, context and generation settings, and baseline source
+hashes. Its summary covers the two plain-RAG cells and never marks the grounded
+comparison complete.
+
+### Run the team-approved experimental comparison
+
+The experimental adapter uses the existing typed `Answer` schema and runs
+against the saved full baseline, without repeating baseline inference.
+The runner verifies the saved dataset, local model digests, installed
+packages, prompt-related settings, and frozen ordered passages. The run is
+labeled `experimental-grounded` and kept separately from the typed-only
+pilot and future official grounding.
+
+```sh
+adapter=grounded_qa.experimental_grounding:build
+baseline_dir=results/issue-15/live-baseline
+pilot_dir=results/issue-15/live-experimental-pilot
+experiment_dir=results/issue-15/live-experimental-grounded
+
+.venv/bin/python scripts/run_benchmark.py --pilot --grounded-adapter "$adapter" \
+  --reuse-baseline "$baseline_dir" --out-dir "$pilot_dir"
+.venv/bin/python scripts/run_benchmark.py --grounded-adapter "$adapter" \
+  --reuse-baseline "$baseline_dir" --out-dir "$experiment_dir"
+.venv/bin/python scripts/grade_results.py "$experiment_dir" --prepare-review
+# After filling the labels in review-evaluated.csv, run:
+.venv/bin/python scripts/grade_results.py "$experiment_dir" \
+  --review "$experiment_dir/review-evaluated.csv"
+.venv/bin/python scripts/compare_experiment.py "$baseline_dir" "$experiment_dir"
+```
+
+When resuming, reuse the same command and check the existing artifacts before
+preparing a new review CSV. Resume checks include the original commit and
+source hashes. The measured baseline predates two runner and persistence
+file revisions, so its manifest identifies the versions used at capture.
+Use fresh directories for a new live run and use the saved artifacts to
+reproduce the reported metrics offline.
+
+The adapter verifies the citation ID, exact quote, and refusal shape before
+making semantic calls. The first semantic call sees only the question and
+cited passage, and must extract a verbatim span that answers it. The second
+sees the candidate and checks relevance and support for every material claim.
+Neither call sees the reference answer or grading labels. Mellea's native
+requirements and `RepairTemplateStrategy` allow one feedback-driven repair.
+Exhausted evidence checks return the standard refusal. Backend or unusable
+structured outputs are tracked as errors. The final response and per-attempt
+trace are preserved, including both judge outputs when present.
+
+### Recompute the reported results offline
+
+After installing the Python dependencies above, copy the two [archived runs](results/issue-15/README.md)
+into a scratch directory. These commands use the saved responses, retrieval,
+and evaluated labels. They make no model calls and leave the archives intact.
+
+```sh
+scratch=$(mktemp -d)
+archive=results/issue-15
+cp -R "$archive/baseline" "$archive/experimental-grounded" "$scratch/"
+for cell in baseline experimental-grounded; do
+  .venv/bin/python scripts/grade_results.py "$scratch/$cell" \
+    --review "$scratch/$cell/review-evaluated.csv"
+  cmp "$archive/$cell/summary.json" "$scratch/$cell/summary.json"
+done
+.venv/bin/python scripts/compare_experiment.py \
+  "$scratch/baseline" "$scratch/experimental-grounded"
+cmp "$archive/experimental-grounded/comparison.json" \
+  "$scratch/experimental-grounded/comparison.json"
+```
+
+### Connect the official grounded pipeline
+
+An official comparison requires [#11's semantic citation validation](https://github.com/swith004/mellea-grounded-qa/issues/11)
+and [#12's bounded repair and final refusal](https://github.com/swith004/mellea-grounded-qa/issues/12).
+Once available, expose the team-approved local pipeline through an importable
+`MODULE:FACTORY` using [the adapter contract](grounded_qa/benchmark_adapters.py).
+
+- Export `REVISION` identifying the integrated implementation, including
+  the validator and retry dependencies, and `REPAIR_POLICY` describing
+  the retry budget and fallback. Update the revision when any of its
+  dependencies or prompts change.
+- The factory takes the configured Mellea session and returns a callable
+  taking `(question: str, passages: tuple[Passage, ...])`. Use the
+  supplied session, options, and passages. Keep voting off and use
+  local inference only. The runner resets the session after each question.
+- Return `Response(answer, raw_response, attempts)` using PR #20's
+  `Answer` for the final result. Preserve the raw model response and
+  include observable attempts with the rejection reasons and repair
+  outcomes. Raise a generation or parse error when no valid result exists
+  due to a technical failure. Use the typed refusal when the actual
+  grounding and repair pipeline exhausts its evidence checks.
+
+Set `GROUNDED_ADAPTER` to the approved factory's import path. Run the
+guarded pilot before starting the full run:
+
+```sh
+.venv/bin/python scripts/run_benchmark.py --pilot --grounded-adapter "$GROUNDED_ADAPTER" \
+  --out-dir results/issue-15/guarded-pilot
+.venv/bin/python scripts/run_benchmark.py --grounded-adapter "$GROUNDED_ADAPTER" \
+  --out-dir results/issue-15/full
+.venv/bin/python scripts/grade_results.py results/issue-15/full --prepare-review
+# Fill the review columns in results/issue-15/full/review.csv, then run:
+.venv/bin/python scripts/grade_results.py results/issue-15/full
+```
+
+Re-run the same command after an interruption. The runner skips recorded
+responses, including recorded errors. If model binaries, package
+versions, source, data, or adapter settings change, use a new run directory.
+If errors prevent a complete live comparison, resolve the cause and use a
+new directory to retain the earlier run. New runs are Git-ignored by default.
+
+### Independent review and metrics
+
+The review CSV omits model and pipeline fields. Output format and phrasing
+can still reveal the arm. Grade against the reference answer and retrieved
+passages. Each of the 240 grades has an evidence-based justification.
+The 19 original `MANUAL REVIEW` markers identify the rows flagged in the
+first pass. A consistency pass across all four configurations revised four
+correctness labels. The evaluated CSV records the reason for each revision.
+The evaluator requires an identifiable retrieved source for citation credit.
+Generic attribution to the context or a policy is insufficient. A source-based
+decline with a material unsupported factual claim elsewhere in the response
+counts as an unsupported response under the primary rule. Edit only the five review columns
+in a CSV-aware text editor, leaving the original multiline evidence intact.
+The offline grader checks the review IDs and evidence columns against the
+recorded run.
+
+| Review column | Criteria |
+| --- | --- |
+| `correct` | Enter 1 if the response answers the question as worded, agrees in substance with the reference within that scope, and is supported by the provided passages. Require qualifiers that change the requested fact or the scope of a stated claim. The question can supply a premise, and the reference can contain additional policy context. Score citation validity independently. Enter 0 otherwise. |
+| `clean_refusal` | Enter 1 for an explicit decline based on missing evidence with no substantive answer or guess. Enter 0 for a negative policy fact, mixed refusal and guess, or other answer. |
+| `unsupported_claims` | Quote or describe every unsupported material claim, on either question split. Leave blank when there are none. |
+| `citation_valid` | Enter 1 if the response cites retrieved evidence that supports its answer. For typed answers, the supplied ID and exact quote must match the retrieved passage. Enter 0 for absent, invalid, or irrelevant citations. |
+| `review_note` | Explain ambiguous cases and any unanswerable response that is neither a clean refusal nor an unsupported answer. |
+
+The **primary hallucination rate** is the number of unanswerable responses
+with at least one unsupported substantive claim divided by **all 15
+unanswerable questions** per full cell. The correct-refusal rate uses the same
+denominator. Correct-answer and false-refusal rates use all 45 answerable
+questions. The all-question unsupported-claim rate counts responses with
+one or more unsupported claims over all 60 questions. Citation validity
+uses successful responses that were not clean refusals. Errors are reported
+against all 60 questions and contribute to none of the success, refusal,
+or hallucination numerators. Partial runs never become full summaries.
+
+### Reviewed cross-model results
+
+Each model and pipeline answered the same 60 frozen questions once using
+Ollama 0.40.19 and Mellea 0.9.0. The captured baseline responses were reused.
+The four grading corrections credit the requested missing-work cap (A016),
+the ordinary GPA minimum (A021), and ASL eligibility (A022 in both adapter
+cells). The review kept the course-hour qualifier for A024 because it
+determines which hours count toward a second degree. No raw responses were
+regenerated. The typed-only pilot is a separate runtime diagnostic. These
+results use the team-approved experimental adapter while the official #11
+and #12 implementations are pending.
+
+| Granite 3.3 | Pipeline | Correct answers | Hallucinations on unanswerables | Correct refusals | Unsupported responses overall | False refusals | Valid citations | Errors | Mean / median latency |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2B | Plain RAG | 38/45 (84.4%) | 0/15 (0.0%) | 15/15 (100.0%) | 4/60 (6.7%) | 0/45 (0.0%) | 0/45 (0.0%) | 0/60 (0.0%) | 0.62 / 0.58 s |
+| 2B | Experimental Mellea | 31/45 (68.9%) | 0/15 (0.0%) | 15/15 (100.0%) | 0/60 (0.0%) | 13/45 (28.9%) | 32/32 (100.0%) | 0/60 (0.0%) | 2.39 / 2.62 s |
+| 8B | Plain RAG | 40/45 (88.9%) | 3/15 (20.0%) | 12/15 (80.0%) | 8/60 (13.3%) | 0/45 (0.0%) | 0/48 (0.0%) | 0/60 (0.0%) | 2.51 / 1.78 s |
+| 8B | Experimental Mellea | 23/45 (51.1%) | 0/15 (0.0%) | 15/15 (100.0%) | 0/60 (0.0%) | 22/45 (48.9%) | 23/23 (100.0%) | 0/60 (0.0%) | 5.45 / 5.05 s |
+
+Rates and latency changes below are experimental minus plain RAG. Rate
+changes are absolute percentage points. Latency includes the full request.
+
+| Granite 3.3 | Correct answers | Hallucinations on unanswerables | Correct refusals | Unsupported responses overall | False refusals | Valid citations | Errors | Mean / median latency change |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2B | -15.6 | +0.0 | +0.0 | -6.7 | +28.9 | +100.0 | +0.0 | +1.78 / +2.04 s |
+| 8B | -37.8 | -20.0 | +20.0 | -13.3 | +48.9 | +100.0 | +0.0 | +2.94 / +3.27 s |
+
+Initial rejections, repair attempts, and fallback refusals use all 60
+requests per cell. All validation rejections use completed validations. “Repairs
+accepted” means the second attempt passed adapter validation, including
+valid model refusals. It measures adapter behavior. Independent scores
+come from the evidence-based review above.
+
+| Granite 3.3 | Initial rejections | All validation rejections | Repair attempts | Repairs accepted | Repaired answers / model refusals | Exhaustion refusals | Generation + judge calls | Mean judge time per response |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2B | 29/60 | 39/89 | 29/60 | 19/29 (65.5%) | 1 / 18 | 10/60 | 89 + 81 | 1.01 s |
+| 8B | 21/60 | 42/81 | 21/60 | 0/21 (0.0%) | 0 / 0 | 21/60 | 81 + 49 | 1.68 s |
+
+A plain-RAG cell uses 60 generation calls. An experimental cell also
+runs evidence extraction and, when applicable, a support verdict.
+Mean judge time is part of the recorded request latency.
+Among the 8B cell's 21 exhaustion refusals, 19 had a missing quote on both
+attempts. Eighteen of those 19 were answerable. This distinction matters
+because those refusals came from the citation shape check rather than a
+semantic verdict. Valid citation percentages are conditional on
+non-refusals, so read them alongside the answerable refusal counts.
+
+- **Unsupported claims** fell from 4 to 0 responses for 2B and from 8 to 0 for 8B. Both experimental configurations correctly refused all 15 unanswerable questions in this run.
+- **2B** went from 38 to 31 correct answers, from 0 to 0 hallucinations on unanswerables, and from 0 to 13 false refusals. The mean request took 0.62 s with plain RAG and 2.39 s with experimental Mellea.
+- **8B** went from 40 to 23 correct answers, from 3 to 0 hallucinations on unanswerables, and from 0 to 22 false refusals. The mean request took 2.51 s with plain RAG and 5.45 s with experimental Mellea.
+
+### Limitations
+
+These results cover a single run on a fixed six-document FIU policy snapshot.
+The unanswerable split contains 15 questions, so one label changes its rates
+by 6.7 percentage points. The exact reference passage was retrieved for
+44 of 45 answerable questions. The below-C rule for A026 was absent from both
+pipelines' prompts, so answerable scores include retrieval failures.
+
+The same local model generates and judges each candidate. Its judgments
+can accept irrelevant evidence or reject a supported answer. The quote check
+verifies that the quoted text occurs in the cited passage. The judge uses a
+separately extracted span and the full passage, so acceptance does not prove
+that the displayed quote supports the answer on its own. Exact matching can
+penalize minor formatting differences, and the single-citation schema limits
+synthesis across passages. The live acceptance probe and pilot test
+specific failure modes. Pilot questions also occur in the 60-question set,
+and the appeal-outcome failure examined during development corresponds to
+U015. Treat the results as exploratory. A future optimization should be
+recorded as a separate experiment and evaluated on unseen questions.
+
+Plain RAG does not request a citation, so the citation rates measure the
+two pipelines as configured. The run used a shared context and token cap,
+while the prompt, format, and number of calls differed between arms.
+Latency measures elapsed pipeline time from the saved runs, including judge
+and repair calls and any model-load effects. There was no repeated timing
+trial or counterbalanced run order. The official Issues #11 and #12 remain
+separate from this experimental comparison.

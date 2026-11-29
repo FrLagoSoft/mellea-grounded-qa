@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from mellea import start_session
 from mellea.backends import ModelOption
 
 from .retrieval import BM25Retriever, Chunk
+from .schemas import Passage
 
 DEFAULT_MODEL = "granite4.1:3b"
 DEFAULT_K = 4
@@ -34,6 +36,15 @@ Context:
 {context}
 
 Question: {question}"""
+
+
+def generate(session, question: str, passages: Iterable[Chunk | Passage]) -> str:
+    """Generate once from passages supplied by the caller, preserving the baseline prompt."""
+    context = "\n".join(f"- {passage.text}" for passage in passages)
+    output = session.instruct(PROMPT.format(context=context, question=question), strategy=None)
+    if not isinstance(output.value, str):
+        raise ValueError("Plain RAG returned a non-text model response")
+    return output.value
 
 
 @dataclass
@@ -59,17 +70,15 @@ class BaselinePipeline:
 
     def answer(self, question: str) -> Result:
         hits = self.retriever.search(question, k=self.k)
-        context = "\n".join(f"- {c.text}" for c, _ in hits)
         start = time.perf_counter()
-        out = self.session.instruct(
-            PROMPT.format(context=context, question=question),
-            strategy=None,
-        )
-        # Each question is independent; don't let earlier Q&A leak into later prompts.
-        self.session.reset()
+        try:
+            raw = generate(self.session, question, (chunk for chunk, _ in hits))
+        finally:
+            # Each question starts with an independent context.
+            self.session.reset()
         return Result(
             question=question,
-            answer=str(out.value).strip(),
+            answer=raw.strip(),
             retrieved=[c for c, _ in hits],
             scores=[round(s, 3) for _, s in hits],
             latency_s=round(time.perf_counter() - start, 2),
