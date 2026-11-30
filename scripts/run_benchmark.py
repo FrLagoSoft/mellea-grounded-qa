@@ -20,6 +20,10 @@ from grounded_qa.benchmark_adapters import baseline, isolated_pipeline, typed_pi
 from grounded_qa.benchmark_config import MODELS, OLLAMA_URL, OPTIONS, REQUEST_TIMEOUT_SECONDS, TOP_K
 from grounded_qa.benchmark_run import file_digest, raw_path, read_records, read_run, run
 
+TEAM_ADAPTER = "grounded_qa.team_grounding:build"
+MEASURED_SCHEMA = "cf2a9b574d038d7b2830a943ea19bf9f5aa5711b40d2af8e35a5ca4a4a098460"
+TEAM_SCHEMA = "78b3ee4f6afaa0dc5bc3d4676391962047e590b2c5ec5d08d50d35df2b068b3f"
+
 
 def load_grounded_factory(spec: str):
     module_name, separator, attribute = spec.partition(":")
@@ -92,6 +96,8 @@ def provenance(backend: dict, adapter: dict | None) -> dict:
         "scripts/run_benchmark.py",
         "requirements.txt",
     )
+    if adapter and adapter.get("entry_point") == TEAM_ADAPTER:
+        paths += ("grounded_qa/grounding.py", "grounded_qa/repair.py")
     return {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "source_sha256": {path: file_digest(ROOT / path) for path in paths},
@@ -118,7 +124,14 @@ def reuse_baseline(directory: Path, current: dict) -> dict:
             raise ValueError(f"Saved baseline provenance differs for {key}")
     for path in ("baseline", "benchmark_config", "benchmark_adapters", "retrieval", "schemas"):
         file = f"grounded_qa/{path}.py"
-        if saved["source_sha256"][file] != current["source_sha256"][file]:
+        pair = (saved["source_sha256"][file], current["source_sha256"][file])
+        if (
+            path == "schemas" and (current.get("grounded_adapter") or {}).get("entry_point") == TEAM_ADAPTER
+            and pair == (MEASURED_SCHEMA, TEAM_SCHEMA)
+        ):
+            # PR #21 makes Answer fields required and nullable. Passage and plain text are unchanged.
+            continue
+        if pair[0] != pair[1]:
             raise ValueError(f"Saved baseline provenance differs for {file}")
     for model in MODELS:
         records = read_records(raw_path(directory, model, "baseline"), manifest, model, "baseline", evidence)

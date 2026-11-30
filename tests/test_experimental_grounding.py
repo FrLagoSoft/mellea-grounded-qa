@@ -79,7 +79,7 @@ def test_valid_answer_and_independent_cited_passage_validation(execute):
     (answer(citation_id="missing"), "unknown_citation"),
     (answer(quote="Ten Working Days"), "invalid_quote"),
     (answer(quote=" "), "invalid_quote"),
-    ('{"found":false,"text":"Maybe tomorrow.","citation_id":null}', "invalid_shape"),
+    ('{"found":false,"text":"Maybe tomorrow.","citation_id":null,"quote":null}', "invalid_shape"),
     ("not JSON", "malformed"),
 ])
 def test_invalid_outputs_trigger_feedback_driven_repair(execute, invalid, reason):

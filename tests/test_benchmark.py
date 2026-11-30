@@ -38,7 +38,7 @@ def test_full_matrix_uses_identical_ordered_passages_and_never_passes_gold(tmp_p
             assert len(passages) == 4
             if arm == "baseline":
                 return Response("fake baseline", " fake baseline ")
-            answer = Answer(text="fake grounded", found=True)
+            answer = Answer(text="fake grounded", citation_id=None, quote=None, found=True)
             return Response(answer, answer.model_dump(), [{"fixture": True}])
 
         return predict
@@ -218,7 +218,7 @@ def test_real_adapters_use_supplied_passages_and_reset_context(monkeypatch):
     def typed(session, **kwargs):
         calls.append(kwargs)
         session.ctx = SimpleNamespace(as_list=lambda: [SimpleNamespace(value="raw typed output")])
-        return Answer(text="no source, but maybe 42", found=False)
+        return Answer(text="no source, but maybe 42", citation_id=None, quote=None, found=False)
 
     monkeypatch.setattr("grounded_qa.answer.answer_from_passages", typed)
     passages = (Passage(id="p", doc="corpus/test.md", text="one policy"),)
