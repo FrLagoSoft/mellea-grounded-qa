@@ -31,7 +31,7 @@ from mellea import (
     ValidationResult,
     generative,
 )
-from mellea.core import Backend, Context
+from mellea.core import Backend, Context, MelleaLogger
 
 from .answer import answer, make_session
 from .fixtures import load_fixture_passages
@@ -107,6 +107,10 @@ def grounding_requirement(question: str, passages: list[Passage], backend: Backe
         if problem is None and a.found:
             assert cited is not None
             problem = await support_problem(question, a, cited, backend)
+        if problem is not None:
+            MelleaLogger.get_logger().info(
+                "Grounding rejected candidate: %s; reason: %s", a.model_dump_json(), problem
+            )
         return ValidationResult(problem is None, reason=problem)  # reason is what a repair strategy shows the model
 
     return Requirement(
@@ -126,8 +130,10 @@ class RefuseIfUngrounded(RejectionSamplingStrategy):
     repair before refusing. Built on Mellea 0.9.0's _sample(), the pinned version.
     """
 
-    def __init__(self) -> None:
-        super().__init__(loop_budget=1)  # one check, no retries; retrying is #12
+    def __init__(self, *, loop_budget: int = 1) -> None:
+        if type(loop_budget) is not int or loop_budget < 1:
+            raise ValueError("loop_budget must be a positive integer")
+        super().__init__(loop_budget=loop_budget)  # #11 keeps one attempt by default
 
     async def _sample(self, *args, **kwargs):
         s_result = await super()._sample(*args, **kwargs)

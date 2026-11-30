@@ -45,7 +45,7 @@ dependencies use version ranges, so this is not a complete dependency lock.
 python -m pytest -v --rootdir=.
 ```
 
-Expected for this revision: `32 passed`. `--rootdir=.` keeps test discovery
+Expected for this revision: `51 passed`. `--rootdir=.` keeps test discovery
 configuration in this checkout even if it is nested inside another project.
 These tests use scripted responses for semantic and integration checks; they
 do not measure a real model's judgment accuracy.
@@ -131,7 +131,8 @@ python -m grounded_qa.check_grounding  # labeled live validator checks; nonzero 
 ```
 
 Expected offline result for #11: `28 passed` (23 grounding tests and five
-scripted pipeline tests). Together with #10's four tests, the full suite has 32.
+scripted pipeline tests). Together with #10's four tests, the #10–#11 checkpoint
+has 32 tests; #12 adds 19 for a total of 51.
 
 | Check | Where it is verified |
 | --- | --- |
@@ -169,7 +170,7 @@ answer(q, passages, m, **grounding_args(q, passages, m))
 `grounding_args()` fills `answer()`'s `requirements` and `strategy` with the
 check and `RefuseIfUngrounded`, a strategy that checks once and swaps a failed
 answer for the refusal (Mellea's own strategies hand back the failed answer).
-Repairing before refusing is #12.
+Repairing before refusing is implemented separately for #12 below.
 
 Note: `RefuseIfUngrounded` and `grounding_args()` are only needed because the
 check is plugged into `answer()` from outside. If `answer()` ran the grounding
@@ -208,7 +209,8 @@ LLM judging is fallible, including at temperature 0. Passing these smoke checks
 does not establish a lower hallucination rate; that requires the shared
 evaluation sets and baseline. A model refusal is accepted without assessing
 whether the question was actually answerable. Backend failures must not be
-interpreted as accepted answers. Retry/repair before final refusal remains #12.
+interpreted as accepted answers. The #11 entry point checks once; use #12's
+`repair_answer()` below for bounded repair before final refusal.
 
 Validated locally on November 29, 2026 with Python 3.13.9, Mellea 0.9.0,
 and Ollama `granite4.1:3b`:
@@ -233,3 +235,105 @@ The fixture IDs remain temporary. Before retrieval integration, confirm Group
 For contract-shaped records, use `Passage.model_validate(record)` to preserve
 the supplied stable IDs. The full syllabus ZIP stays outside Git; corpus
 extraction is not required to validate these starting passages.
+
+### Repair / refuse on unsupported answers (#12)
+
+Assignment: [issue #12](https://github.com/swith004/mellea-grounded-qa/issues/12).
+When grounding fails, repair within a sampling budget; if no supported answer
+is produced, return `not found in the sources`.
+
+```python
+from grounded_qa.repair import repair_answer
+
+result = repair_answer("How many credits is COP 3530?", loop_budget=3)
+print(result.model_dump_json(indent=2))
+```
+
+`repair_answer(question, passages=None, m=None, *, loop_budget=3)` accepts the
+same passages and session used by #10–#11. Omitting passages uses the three
+syllabus fixtures. It preserves the shared four-field `Answer` shape.
+
+- The budget is a positive integer counting total answer attempts, including
+  the initial attempt: three means one initial attempt and at most two repairs.
+- Every candidate must pass #11's citation and semantic support checks.
+- Failed candidates and validation reasons are included in the next prompt.
+  The strategy extends Mellea's `RejectionSamplingStrategy` through the existing
+  refusal strategy. Feedback is attached to the generative action because
+  `SimpleContext` does not forward conversation history. Mellea's generic
+  `RepairTemplateStrategy` repairs `Instruction` objects, not this generative stub.
+- A supported answer or a model-produced refusal stops the loop immediately.
+- Exhausting the budget returns the standard refusal below, never a failed
+  candidate. Judge calls are additional model calls, outside the answer-attempt
+  count. Backend/parsing errors propagate instead of becoming accepted answers.
+- A budget of one reproduces #11's single-attempt behavior. Its entry point
+  and existing tests remain unchanged.
+
+```json
+{"text":"not found in the sources","citation_id":null,"quote":null,"found":false}
+```
+
+Run the issue-specific offline tests after the setup above:
+
+```bash
+python -m pytest -v --rootdir=. tests/test_repair.py
+```
+
+Expected: `19 passed`. They exercise the actual Mellea sampling loop using
+scripted responses: early success, repair after citation/semantic failure,
+feedback in the next prompt, success on the final attempt, exact budget limits
+of one/two/three, semantic failures on an unanswerable question, immediate and
+repaired refusals, invalid budgets, and a judge backend failure. Additional
+checks verify rejection diagnostics and that the live scorer catches false
+refusals and invented answers. The full #10–#12 suite is
+`python -m pytest -v --rootdir=.` with 51 tests.
+
+With Ollama running and `granite4.1:3b` installed, run actual generation:
+
+```bash
+python -m grounded_qa.repair
+```
+
+For automated live acceptance checks (including answerable questions), run:
+
+```bash
+python -m grounded_qa.check_repair --repeat 2
+```
+
+Expected: `8/8 live repair checks passed` for two runs of four questions. The
+command checks expected answer facts, citations/quotes, and exact refusals.
+It exits nonzero on a false refusal or an unexpected answer; backend errors
+also fail the command. Expected facts are used only for scoring, never given
+to the answering model. This is a small fixture smoke check, not a complete
+semantic accuracy benchmark. Rejected attempts log the candidate and whether
+the failure was citation/quote integrity or semantic support, so a recurring
+prerequisites false refusal can be diagnosed from its actual validation reason.
+
+This demo uses the same four questions as #11, now with at most three answer
+attempts each. Credits and prerequisites are answerable from the fixtures;
+the instructor and COP 3337 credit count are absent and should be refused.
+Inspect the JSON and progress output. It is a manual demo, not an automated
+accuracy benchmark. A false refusal can still occur; valid refusals stop
+immediately, and a fallible judge is not made reliable merely by retrying.
+
+The three fixtures and scripted cases verify the starting implementation.
+Run the shared unanswerable evaluation set when Group 6 supplies it before
+claiming the full issue acceptance criterion has been measured on that set.
+
+Recorded local #12 verification on November 29, 2026: all 49 offline tests
+passed. In the live demo, the credits answer passed on attempt one; the absent
+instructor was refused on attempt one; the absent COP 3337 credit count was
+refused after three rejected candidates. The answerable prerequisites question
+also exhausted three attempts and was refused. That known false refusal
+remains unresolved; these results verify bounded attempts and refusal on the
+fixture's unanswerable questions, not accuracy across the full dataset.
+
+Follow-up verification on November 29, 2026: all 51 offline tests passed.
+The prerequisites question passed isolated diagnostics and then both complete
+acceptance runs (`8/8 live repair checks passed`), with valid answers and exact
+quotes. Both missing-information questions were refused in both runs. A
+controlled live check injected an invalid first citation; Ollama repaired it
+and produced a supported answer on attempt two. The original prerequisites
+failure did not recur during these diagnostics, so its historical cause has
+not been established. Keep it as an intermittent model-quality risk rather
+than claiming it has been permanently eliminated. The automated live checker
+now detects a recurrence, and rejection logs expose the candidate and reason.
