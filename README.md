@@ -351,6 +351,69 @@ not been established. Keep it as an intermittent model-quality risk rather
 than claiming it has been permanently eliminated. The automated live checker
 now detects a recurrence, and rejection logs expose the candidate and reason.
 
+## Group 8: Stability and benchmark
+
+The Group 8 submission covers [#14 majority voting](https://github.com/swith004/mellea-grounded-qa/pull/19),
+[#15 cross-model benchmarking](https://github.com/swith004/mellea-grounded-qa/pull/22),
+and the [#8 results write-up and demo](https://github.com/swith004/mellea-grounded-qa/issues/8).
+The benchmark table and demo commands below are inputs for Issue #8.
+
+### Fresh clone for the Issue #15 benchmark
+
+The published PR #22 head contains the pinned policy data, both Mellea
+implementations, and the saved outputs. While the PRs are open, check out
+PR #22 to get those inputs from GitHub.
+
+```sh
+git clone https://github.com/swith004/mellea-grounded-qa.git
+cd mellea-grounded-qa
+git fetch origin refs/pull/22/head:refs/remotes/origin/group8-benchmark
+git switch --detach origin/group8-benchmark
+```
+
+Use [the local setup](#local-setup-and-pilot) and
+[offline reproduction commands](#recompute-the-reported-results-offline)
+to reproduce the table. For a live demo, run
+[the PR #21 team pilot](#run-the-pr-21-team-comparison) from this checkout.
+
+### Majority voting (Issue #14)
+
+Rafael Paz's PR #19 uses Mellea 0.8.0 and `granite4.1:3b`. The module
+compares voting off with voting on. Each voting call selects a representative
+answer from five samples. The reported mean drift was 0.047 with voting off
+and 0.005 with voting on in the recorded run. Drift is one minus the mean
+pairwise RougeL F-measure across five answers to the same question. The
+selection and the score both use RougeL, and voting costs five samples
+per answer. [PR #19 instructions and results](https://github.com/swith004/mellea-grounded-qa/pull/19)
+
+Use a separate fresh checkout and Python environment for this experiment.
+PR #19 expects three syllabi under `CSCourseSyllabi/`. The commands below
+copy the inputs from PR #18's pinned corpus revision. Start local Ollama
+using the setup below before running the model.
+
+```sh
+git clone https://github.com/swith004/mellea-grounded-qa.git mellea-voting
+cd mellea-voting
+git fetch origin refs/pull/19/head:refs/remotes/origin/group8-voting \
+  refs/pull/18/head:refs/remotes/origin/group5-corpus
+git switch --detach origin/group8-voting
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m pytest -q
+
+mkdir -p CSCourseSyllabi
+for course in CIS_3590 COP_3337 COP_4338; do
+  git show "2c28d8539ff4b6b057b24e9f20801ab38ecd70be:corpus/$course.docx" \
+    > "CSCourseSyllabi/$course.docx"
+done
+ollama pull granite4.1:3b
+.venv/bin/python -m grounded_qa.majority_voting
+```
+
+To enable voting for one question, call
+`ask_question(course_code, question, voting=True)` from
+`grounded_qa.majority_voting` in the PR #19 checkout.
+
 ## Issue #15 cross-model benchmark
 
 The comparison uses [PR #16's policy corpus, question set, BM25 retriever, and
@@ -429,6 +492,32 @@ runtime and package versions, context and generation settings, and baseline sour
 hashes. Its summary covers the two plain-RAG cells and never marks the grounded
 comparison complete.
 
+### Match the archived live environment
+
+The live replay checks exact Python, package, Ollama, and model versions
+against the saved baseline. Use the following environment for live replays
+of the experimental or PR #21 arms. The offline summaries only need the
+regular setup above.
+
+```sh
+replay_env=$(mktemp -d)
+python3 - <<'PY' > "$replay_env/requirements.txt"
+import json
+from pathlib import Path
+
+manifest = json.loads(Path("results/issue-15/baseline/manifest.json").read_text())
+for package, version in sorted(manifest["provenance"]["packages"].items()):
+    print(f"{package}=={version}")
+PY
+uv venv --python 3.12.16 "$replay_env/.venv"
+replay_python="$replay_env/.venv/bin/python"
+uv pip sync --python "$replay_python" "$replay_env/requirements.txt"
+```
+
+The archived server was Ollama 0.40.19. Both Granite tags and the recorded
+digests are listed in the baseline manifest. The runner confirms these
+versions before it reuses the saved baseline.
+
 ### Run the team-approved experimental comparison
 
 The experimental adapter uses the existing typed `Answer` schema and runs
@@ -436,25 +525,26 @@ against the saved full baseline, without repeating baseline inference.
 The runner verifies the saved dataset, local model digests, installed
 packages, prompt-related settings, and frozen ordered passages. The run is
 labeled `experimental-grounded` and kept separately from the typed-only
-pilot and the PR #21 team run. Run the following commands from the prior
-experimental checkout at `c365261` to reproduce the measured Answer schema.
+pilot and the PR #21 team run. The public PR contains the experimental
+implementation, and PR #20 provides the historical Answer schema. Use a
+temporary worktree to replay that configuration.
 
 ```sh
 adapter=grounded_qa.experimental_grounding:build
-baseline_dir=results/issue-15/live-baseline
-pilot_dir=results/issue-15/live-experimental-pilot
-experiment_dir=results/issue-15/live-experimental-grounded
-
-.venv/bin/python scripts/run_benchmark.py --pilot --grounded-adapter "$adapter" \
-  --reuse-baseline "$baseline_dir" --out-dir "$pilot_dir"
-.venv/bin/python scripts/run_benchmark.py --grounded-adapter "$adapter" \
-  --reuse-baseline "$baseline_dir" --out-dir "$experiment_dir"
-.venv/bin/python scripts/grade_results.py "$experiment_dir" --prepare-review
-# After filling the labels in review-evaluated.csv, run:
-.venv/bin/python scripts/grade_results.py "$experiment_dir" \
-  --review "$experiment_dir/review-evaluated.csv"
-.venv/bin/python scripts/compare_experiment.py "$baseline_dir" "$experiment_dir"
+experiment_root=$(mktemp -d)
+git worktree add --detach "$experiment_root/checkout" 59c3456
+(
+  cd "$experiment_root/checkout"
+  git restore --source=0b4c36a -- grounded_qa/schemas.py
+  baseline_dir=results/issue-15/baseline
+  "$replay_python" scripts/run_benchmark.py --pilot --grounded-adapter "$adapter" \
+    --reuse-baseline "$baseline_dir" --out-dir "$experiment_root/pilot"
+)
 ```
+
+For the full run, repeat the command in the same temporary checkout with
+`--pilot` removed and a new output directory. Use the grading commands below
+on the new results before comparing them with the saved baseline.
 
 When resuming, reuse the same command and check the existing artifacts before
 preparing a new review CSV. Resume checks include the original commit and
@@ -524,11 +614,16 @@ retrieval. It allows the known PR #21 `Answer` schema change. The
 archive=results/issue-15
 adapter=grounded_qa.team_grounding:build
 pilot_dir=$archive/live-team-pilot
-team_dir=$archive/live-team-grounded
 
-.venv/bin/python scripts/run_benchmark.py --pilot --grounded-adapter "$adapter" \
+"$replay_python" scripts/run_benchmark.py --pilot --grounded-adapter "$adapter" \
   --reuse-baseline "$archive/baseline" --out-dir "$pilot_dir"
-.venv/bin/python scripts/run_benchmark.py --grounded-adapter "$adapter" \
+```
+
+For the full benchmark, run the following commands after the pilot.
+
+```sh
+team_dir=$archive/live-team-grounded
+"$replay_python" scripts/run_benchmark.py --grounded-adapter "$adapter" \
   --reuse-baseline "$archive/baseline" --out-dir "$team_dir"
 .venv/bin/python scripts/grade_results.py "$team_dir" --prepare-review
 # After filling the labels in review.csv, run:
@@ -542,6 +637,31 @@ Re-run the same command after an interruption. The runner skips recorded
 responses, including recorded errors. Use a fresh directory if model
 binaries, packages, source, data, or adapter settings change. New runs are
 Git-ignored by default.
+
+### Demo: a grounded answer and a refusal
+
+Set up the two Granite models and the archived live environment, then run
+the team pilot above. It records four questions per model. In the pilot
+output, inspect `A001` for the FIU academic warning threshold, including
+the answer and its quote when the model returns one. Inspect `U015` for
+the student-specific appeal question. The provided passages describe the
+appeal process, and a refusal is the expected outcome. A pilot is a fresh
+run, so compare each response with the saved evidence.
+
+```sh
+"$replay_python" - "$pilot_dir" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+for path in sorted(Path(sys.argv[1]).glob("*.jsonl")):
+    for line in path.read_text().splitlines():
+        row = json.loads(line)
+        if row["question_id"] in {"A001", "U015"}:
+            print(row["model"], row["question_id"], row["status"])
+            print(row.get("answer", row.get("error")))
+PY
+```
 
 ### Independent review and metrics
 
