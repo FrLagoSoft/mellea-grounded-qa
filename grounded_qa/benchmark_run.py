@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -50,18 +49,19 @@ def write_atomic(path: Path, content: str) -> None:
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=TEMP_PREFIX, delete=False
+            mode="w", encoding="utf-8", newline="", dir=path.parent, prefix=TEMP_PREFIX, delete=False
         ) as stream:
             temp_path = Path(stream.name)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         temp_path.replace(path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        if os.name != "nt":  # Windows can't open a directory to fsync it
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -71,8 +71,15 @@ def write_atomic(path: Path, content: str) -> None:
 def locked_run(directory: Path) -> Iterator[None]:
     with (directory / ".lock").open("a", encoding="utf-8") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+            if os.name == "nt":  # fcntl is POSIX-only; lock the first byte on Windows
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
             raise ValueError(f"Run is in use: {directory}") from exc
         yield
 

@@ -127,7 +127,7 @@ def test_grade_exports_blinded_review_and_reports_errors_separately(tmp_path):
     run_fixture(tmp_path, factory)
     path = tmp_path / "review.csv"
     grade_results.grade(tmp_path, path, prepare=True)
-    with path.open(newline="") as stream:
+    with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         assert "pipeline" not in reader.fieldnames
         assert "model" not in reader.fieldnames
@@ -136,7 +136,7 @@ def test_grade_exports_blinded_review_and_reports_errors_separately(tmp_path):
     assert rows == sorted(rows, key=lambda row: row["review_id"])
 
     def save():
-        with path.open("w", newline="") as stream:
+        with path.open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=grade_results.REVIEW_FIELDS + grade_results.LABELS)
             writer.writeheader()
             writer.writerows(rows)
