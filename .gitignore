@@ -22,13 +22,15 @@ models/
 .DS_Store
 Thumbs.db
 
-# Include only the two measured full runs needed to reproduce Issue #15.
+# Include only the measured full runs needed to reproduce Issue #15.
 /results/issue-15/*
 !/results/issue-15/README.md
 !/results/issue-15/baseline/
 !/results/issue-15/experimental-grounded/
+!/results/issue-15/team-grounded/
 /results/issue-15/baseline/*
 /results/issue-15/experimental-grounded/*
+/results/issue-15/team-grounded/*
 !/results/issue-15/baseline/manifest.json
 !/results/issue-15/baseline/retrieval.json
 !/results/issue-15/baseline/granite3.3-2b_baseline.jsonl
@@ -42,3 +44,10 @@ Thumbs.db
 !/results/issue-15/experimental-grounded/review-evaluated.csv
 !/results/issue-15/experimental-grounded/summary.json
 !/results/issue-15/experimental-grounded/comparison.json
+!/results/issue-15/team-grounded/manifest.json
+!/results/issue-15/team-grounded/retrieval.json
+!/results/issue-15/team-grounded/granite3.3-2b_grounded.jsonl
+!/results/issue-15/team-grounded/granite3.3-8b_grounded.jsonl
+!/results/issue-15/team-grounded/review-evaluated.csv
+!/results/issue-15/team-grounded/summary.json
+!/results/issue-15/team-grounded/comparison.json
