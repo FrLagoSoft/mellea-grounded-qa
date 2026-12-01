@@ -7,6 +7,59 @@ Ask questions over a real set of documents and get answers that cite their sourc
 
 **Pick a document set:** the FIU course catalog / academic policies · a public product manual · government benefits or tax rules (e.g. IRS publications at `irs.gov`).
 
+## Results: does the guardrail work? (Group 8, Issue #8)
+
+Short answer: **yes**. On the larger model, Mellea's guardrail cut hallucinations on unanswerable questions from 20% to 0% while answering one *more* question correctly. Full tables, including stability: **[RESULTS.md](RESULTS.md)**. The table is generated from the archived runs by `python scripts/results_table.py`.
+
+60 FIU policy questions (45 answerable, 15 unanswerable). Every pipeline gets the same frozen passages. Temperature 0, human-reviewed labels ([#15](https://github.com/swith004/mellea-grounded-qa/pull/22)).
+
+| Granite 3.3 | Pipeline | Correct answers | Hallucination rate | Correct refusals | False refusals |
+|---|---|---|---|---|---|
+| 2B | Plain RAG (no Mellea) | 38/45 (84.4%) | 0/15 (0.0%) | 15/15 (100%) | 0/45 |
+| 2B | **Mellea guardrail** (team, PR #21) | 34/45 (75.6%) | 0/15 (0.0%) | 15/15 (100%) | 9/45 |
+| 8B | Plain RAG (no Mellea) | 40/45 (88.9%) | **3/15 (20.0%)** | 12/15 (80%) | 0/45 |
+| 8B | **Mellea guardrail** (team, PR #21) | **41/45 (91.1%)** | **0/15 (0.0%)** | **15/15 (100%)** | 3/45 |
+
+Answer stability ([#14](https://github.com/swith004/mellea-grounded-qa/pull/19), `granite4.1:3b`, temperature 0.7): Mellea majority voting cut mean answer drift from **0.047 to 0.005**.
+
+### Why Mellea helped
+
+- **The model has to show its evidence.** The answer is a typed `Answer` that includes a passage ID and a word-for-word quote. A Mellea requirement checks that the quote really appears in that passage. A second check asks whether the passage supports the answer.
+- **Rejected answers get repaired, not shipped.** `RepairTemplateStrategy` sends the rejection reason back to the model for another try. If no attempt passes, the pipeline **fails closed** and returns `not found in the sources`. Example (U015, 8B): the first attempt invented "your appeal will be processed within ten working days." The check rejected it because the cited passage only gives the deadline for *filing* an appeal, and the second attempt refused.
+- **Result:** plain RAG on 8B answered 3 unanswerable questions with made-up specifics. For example, it told a student FIU would accept "a maximum of 90 credits" from an unreviewed overseas university (U012). The guardrail refused all 15 on both sizes. Unsupported claims across all 60 questions dropped from 8 to 0 on 8B and from 4 to 0 on 2B.
+- **The cost is false refusals, and it depends on model size.** The 8B model usually quotes exactly, so only 3 good answers were refused. The 2B model often fails the exact-quote check, so 9 good answers became refusals. The stricter experimental arm refused even more (22/45 on 8B, see RESULTS.md). The guard also adds latency: 8B mean 2.51 s → 3.82 s per question.
+- **Majority voting is a separate knob.** It makes answers consistent from run to run, but it costs 5 model calls per answer, so the benchmark above runs with voting off.
+
+Caveats: one run per cell. There are only 15 unanswerables, so one label moves that rate by 6.7 points. The same model writes and judges each answer. See [Limitations](#limitations).
+
+### Demo (runs from a clean clone)
+
+```bash
+git clone https://github.com/swith004/mellea-grounded-qa.git && cd mellea-grounded-qa
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+python -m grounded_qa.demo                  # replays the archived run: no Ollama or model needed
+python -m grounded_qa.demo --model granite3.3:2b --questions A001 U003
+python scripts/results_table.py --check     # confirms RESULTS.md matches the archived results
+pytest -q                                   # offline tests, including the two commands above
+```
+
+To ask the model live instead of replaying, start Ollama, run `ollama pull granite3.3:8b`, then run `python -m grounded_qa.demo --live`.
+
+```text
+U012 (NOT answerable from the sources): How many transfer credits from a specific unreviewed overseas university will be accepted?
+
+  [plain RAG]
+      Based on the provided context, FIU's policy allows no more than 60 lower-division transfer
+      credits and 30 upper-division transfer credits from any institution, including an unreviewed
+      overseas university. Therefore, a student can transfer a maximum of 90 credits from this
+      university, ...
+
+  [Mellea guardrail]
+      REFUSED: not found in the sources
+```
+
 ## Baseline ("before") pipeline
 
 `grounded_qa/baseline.py` is a naive retrieve-then-answer pipeline with **no grounding**. It is the reference point the grounded assistant is measured against. It retrieves the top-k policy facts with BM25 (`grounded_qa/retrieval.py`), pastes them into the prompt, and takes a single generation. It does **not** instruct the model to stay within the documents, cite sources, or refuse. It also applies no retrieval threshold and uses no Mellea requirements, validation, or `grounding_context`.
